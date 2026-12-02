@@ -323,6 +323,7 @@ Usage:
   winTTSas speed [0.25-4.0]
   winTTSas pitch [-12..+12]
   winTTSas normalize [on|off]
+  winTTSas whilePlaying [off|volume [0-100]|pause]
   winTTSas port [port]
   winTTSas format [mp3|wav|opus|aac|flac|pcm]
   winTTSas sanitize [on|off|--test <text>]
@@ -355,7 +356,7 @@ server. `winTTSas version` prints the version.
 | `winTTSas start --foreground` | Run the server in this console; `Ctrl+C` stops it |
 | `winTTSas start --quiet` | Start if needed and print only the base URL |
 | `winTTSas stop` | Graceful shutdown, with a force-kill fallback |
-| `winTTSas status` | State, PID, URL, voice, format, speed, pitch, normalization, hotkeys, queue, logon |
+| `winTTSas status` | State, PID, URL, voice, format, speed, pitch, while-playing mode, hotkeys, queue, logon |
 | `winTTSas status --json` | The same data as JSON |
 
 ```powershell
@@ -395,6 +396,7 @@ argument, each command prints the current value.
 | `winTTSas pitch [semitones]` | -12..+12 | `0` | Shifts pitch, keeps duration |
 | `winTTSas volume [dB]` | -24..+24 | `0` | Alias `gain`; applied with a limiter |
 | `winTTSas normalize [on\|off]` | | `off` | Loudness normalization (`loudnorm`) |
+| `winTTSas whilePlaying [off\|volume [0-100]\|pause]` | 0-100 | `volume 50%` | Ducks or pauses other audio while speaking |
 | `winTTSas format [format]` | see below | `mp3` | Hot-reloaded, no restart |
 | `winTTSas port [port]` | 1024-65535 | `5178` | Restarts the server |
 
@@ -439,6 +441,45 @@ Registration failures are reported instead of being silent: a chord that
 Windows or another application already owns shows up in `change`, `on`, and
 `status`. An invalid chord is kept verbatim in `config.json` so the error can
 be read back. Hotkeys need the running server, so use `start` or `logon on`.
+
+#### While the voice plays
+
+By default other audio is ducked to 50% while the voice speaks, then restored.
+`off` turns that behaviour off entirely:
+
+| Command | Effect |
+|---|---|
+| `winTTSas whilePlaying` | Show the current mode |
+| `winTTSas whilePlaying off` | Leave other audio alone |
+| `winTTSas whilePlaying volume [0-100]` | Duck other apps to that percentage of their own volume |
+| `winTTSas whilePlaying pause` | Pause other media, then resume it |
+| `winTTSas whilePlaying restore` | Unduck and unpause right now |
+
+```powershell
+winTTSas whilePlaying volume 50   # cut everything else in half
+winTTSas whilePlaying pause       # stop the music while the voice speaks
+winTTSas whilePlaying off
+```
+
+`volume` is relative: each app is scaled to that percentage of the level it
+already had and restored exactly when the clip ends, so `0` mutes other audio
+without stopping it. `pause` uses the Windows global media transport controls,
+so it reaches apps that publish a media session (browsers, Spotify, VLC, Media
+Player) and quietly skips the rest. Only sessions that were playing get paused,
+and only those are resumed.
+
+Both modes also pick up audio that starts mid-sentence, so a video opened
+halfway through a long read is covered. The setting applies to hotkey reads and
+to `winTTSas sample` on the default output device.
+
+The same setting is available over HTTP: `GET /v1/while-playing` reports it,
+`POST /v1/while-playing` changes it (`{"mode":"pause"}` or
+`?mode=volume&volume=30`), and `POST /v1/while-playing/restore` undoes a
+leftover. See [the reference](docs/reference.md#while-playing).
+
+If the server is killed mid-sentence, other audio can be left ducked or paused;
+`winTTSas whilePlaying restore` undoes it (and `status` warns), including when
+no server is running. Graceful stops and logoff restore automatically.
 
 #### Sample playback
 
@@ -561,6 +602,9 @@ weakest: path segments, query string, JSON body, CLI/config defaults.
 | `GET` | `/healthz` | `{"ok":true}` liveness probe |
 | `GET` | `/doctor` | Adapter, voices, ffmpeg, cache, paths |
 | `GET` | `/v1/models` | OpenAI model list |
+| `GET` | `/v1/while-playing` | Current duck/pause mode |
+| `POST` | `/v1/while-playing` | Change the duck/pause mode |
+| `POST` | `/v1/while-playing/restore` | Unduck and unpause now |
 | `GET` | `/v1/audio/voices` | Installed Windows voices |
 | `POST` | `/v1/audio/speech` | OpenAI-compatible synthesis |
 | `GET` | `/v1/audio/speech` | Synthesis from query parameters |
@@ -634,6 +678,22 @@ curl.exe -s http://127.0.0.1:5178/v1/models
 
 All three are accepted and ignored; the model name does not change synthesis.
 Some clients call this endpoint before speaking, so it exists to satisfy them.
+
+#### `GET /v1/while-playing`
+
+```powershell
+curl.exe -s http://127.0.0.1:5178/v1/while-playing
+```
+
+```json
+{ "object": "while_playing", "mode": "volume", "volume": 50, "description": "volume 50%" }
+```
+
+`POST` the same path with `{"mode":"pause"}` (or `?mode=volume&volume=30`) to
+change it, and `POST /v1/while-playing/restore` to put the other audio back
+immediately. `mode` is `off`, `volume`, or `pause`; `volume` is 0-100. It is the
+same setting as `winTTSas whilePlaying`, and it is protected by the API token
+like the rest of `/v1`.
 
 #### `GET /v1/audio/voices`
 

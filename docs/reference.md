@@ -28,6 +28,7 @@ Working v0.7.0. Tested on Windows 11 with `Microsoft Andrew (Natural HD)`.
   - [Voices](#voices)
   - [Defaults](#defaults)
   - [Global hotkeys](#global-hotkeys)
+  - [While the voice plays](#while-the-voice-plays)
   - [Sample playback](#sample-playback)
   - [Sanitization](#sanitization)
   - [Autostart and uninstall](#autostart-and-uninstall)
@@ -40,6 +41,7 @@ Working v0.7.0. Tested on Windows 11 with `Microsoft Andrew (Natural HD)`.
   - [Output formats](#output-formats)
   - [Models and voices](#models-and-voices)
   - [Status and doctor](#status-and-doctor)
+  - [While playing](#while-playing)
   - [Authentication and CORS](#authentication-and-cors)
   - [Response headers](#response-headers)
   - [Errors](#errors)
@@ -254,6 +256,7 @@ format:   wav
 gain:     0.0 dB
 pitch:    0.0 semitones
 normalize: off
+whilePlaying: volume 50%
 speed:    2.00 (SAPI rate 6)
 ...
 ffmpeg:   ffmpeg version 9.1-full_build ...
@@ -399,7 +402,7 @@ re-register the adapter.
 | `winTTSas start --foreground` | Run the server in this console |
 | `winTTSas start --quiet` | Start if needed, print only the base URL |
 | `winTTSas stop` | Graceful shutdown, with a force-kill fallback |
-| `winTTSas status` | State, PID, URL, voice, format, speed, pitch, normalization, hotkeys, queue, logon |
+| `winTTSas status` | State, PID, URL, voice, format, speed, pitch, while-playing mode, hotkeys, queue, logon |
 | `winTTSas status --json` | Same data as JSON |
 
 Examples:
@@ -442,6 +445,7 @@ With no argument each command prints the current value.
 | `winTTSas speed [factor]` | 0.25-4.0 | Maps to SAPI rate -10..10 |
 | `winTTSas pitch [semitones]` | -12..+12 | Shifts pitch, keeps duration and tempo |
 | `winTTSas normalize [on\|off]` | | Loudness normalization (`loudnorm`) |
+| `winTTSas whilePlaying [off\|volume [0-100]\|pause]` | 0-100 | Duck or pause other audio while the voice speaks; default `volume 50` |
 | `winTTSas volume [dB]` | -24..+24 | Alias: `gain`; applied with a limiter |
 | `winTTSas format [format]` | see below | Hot-reloaded, no restart |
 | `winTTSas port [port]` | 1024-65535 | Restarts the server if running |
@@ -522,6 +526,58 @@ Registration failures are reported instead of being silent: a chord that
 Windows or another application already owns shows up in `change`, `on`, and
 `status`. An invalid chord is kept verbatim in `config.json` so the error can be
 read back. The hotkeys need the running server, so use `start` or `logon on`.
+
+### While the voice plays
+
+By default other audio is ducked to 50% while the voice speaks and restored
+afterwards. These commands change that:
+
+| Command | Effect |
+|---|---|
+| `winTTSas whilePlaying` | Show the current mode |
+| `winTTSas whilePlaying off` | Leave other audio alone |
+| `winTTSas whilePlaying volume [0-100]` | Duck other apps to that percentage of their own volume |
+| `winTTSas whilePlaying pause` | Pause other media, then resume it |
+| `winTTSas whilePlaying restore` | Unduck and unpause right now |
+
+```powershell
+winTTSas whilePlaying            # print the current mode
+winTTSas whilePlaying volume 50  # cut everything else in half
+winTTSas whilePlaying volume     # keep the mode, use the stored percentage
+winTTSas whilePlaying pause      # stop the music while the voice speaks
+winTTSas whilePlaying off
+winTTSas whilePlaying restore    # undo a leftover duck or pause
+```
+
+`volume` is relative, not absolute: each app is scaled to that percentage of the
+level it already had, so a quiet app stays quiet, and the exact original value
+is written back when the clip ends. `0` mutes other apps for the length of the
+clip without stopping playback.
+
+`pause` uses the Windows global media transport controls (`Windows.Media.Control`),
+so it only reaches apps that publish a media session: browsers, Spotify, VLC,
+Media Player, and similar. Only sessions that were playing are paused, and only
+those are resumed. Resuming something yourself mid-sentence is respected; the
+watcher will not pause it again and will not resume it twice.
+
+Both modes keep watching for new audio while the voice runs, so a video opened
+halfway through a long read is ducked or paused too. The setting covers hotkey
+reads from the server and `winTTSas sample` playback on the default output
+device. It never applies to synthesis requests served over HTTP, because those
+return audio to the client instead of playing it here.
+
+Limits worth knowing:
+
+- Apps that hold the device in exclusive mode cannot be ducked or paused.
+- Apps with no audio session (system sounds, many games) are simply skipped.
+- Ducking moves that app's slider in the Windows volume mixer for the length of
+  the clip, because that slider is the same per-app volume WASAPI exposes.
+
+If the server is killed mid-sentence, other audio can stay ducked or paused.
+`winTTSas whilePlaying restore` undoes a leftover even when no server is running
+(the values are recorded in `%LOCALAPPDATA%\winTTSas\while-playing.json`), and
+`status` warns when a leftover exists. Graceful `stop`, logoff, and normal
+process exit restore automatically.
 
 ### Sample playback
 
@@ -703,6 +759,9 @@ The OpenAI-compatible base URL is `http://127.0.0.1:5178/v1`.
 | `POST` | `/v1/audio/speech/{key}/{value}/...` | JSON body plus URL values |
 | `POST` | `/v1/{key}/{value}/...` | Shorthand for the same thing |
 | `GET` | `/v1/models` | `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` |
+| `GET` | `/v1/while-playing` | Current duck/pause mode |
+| `POST` | `/v1/while-playing` | Change the duck/pause mode |
+| `POST` | `/v1/while-playing/restore` | Unduck and unpause now |
 | `GET` | `/v1/audio/voices` | Installed Windows voices |
 | `GET` | `/health` | Compact status |
 | `GET` | `/doctor` | Adapter, voices, ffmpeg path, cache |
@@ -948,13 +1007,46 @@ curl.exe -s http://127.0.0.1:5178/doctor
 ```
 
 `/health` returns `ok`, version, PID, port, base URL, default voice, format,
-gain, pitch, normalization, speed, rate, voice counts, queue, workers, and
-whether ffmpeg is available.
+gain, pitch, normalization, while-playing mode, speed, rate, voice counts,
+queue, workers, and whether ffmpeg is available.
 
 `/doctor` returns the config/log paths, adapter status (`ok`, `x64 only`,
 `x86 only`, or `not registered`), the voice list, the ffmpeg version and
 resolved `ffmpegPath`, cache stats, and the full status object. Use it first
 when something is wrong.
+
+### While playing
+
+`/v1/while-playing` reads and writes the same setting as the CLI, so a client
+can duck or pause other audio without shelling out. It is protected by the API
+token like the rest of `/v1`.
+
+| Method and path | Effect |
+|---|---|
+| `GET /v1/while-playing` | Current mode and percentage |
+| `POST /v1/while-playing` | Set `mode` and/or `volume` |
+| `POST /v1/while-playing/restore` | Unduck and unpause immediately |
+
+```powershell
+curl.exe -s http://127.0.0.1:5178/v1/while-playing
+# {"object":"while_playing","mode":"volume","volume":50,"description":"volume 50%"}
+
+$body = '{"mode":"pause"}'
+curl.exe -s -X POST http://127.0.0.1:5178/v1/while-playing `
+  -H "Content-Type: application/json" `
+  -d $body
+
+# The same thing as query parameters, handy from a browser or a shell:
+curl.exe -s -X POST "http://127.0.0.1:5178/v1/while-playing?mode=volume&volume=30"
+
+# Put everything back right now (for example after a killed server):
+curl.exe -s -X POST http://127.0.0.1:5178/v1/while-playing/restore
+```
+
+`mode` accepts `off`, `volume`, or `pause`; `volume` is a whole number from 0 to
+100 and is kept when a request only changes the mode. Invalid values return
+`400` with the usual error shape. The change is written to `config.json` and
+applies from the next clip, exactly like the CLI command.
 
 ### Authentication and CORS
 
@@ -1064,6 +1156,10 @@ CLI; both are equivalent. The server hot-reloads the file on the next request.
   "hotkeys": {
     "selectedText": { "enabled": true, "shortcut": "Ctrl+Alt+R" },
     "clipboard": { "enabled": true, "shortcut": "Ctrl+Alt+C" }
+  },
+  "whilePlaying": {
+    "mode": "volume",
+    "volume": 50
   }
 }
 ```
@@ -1098,6 +1194,8 @@ CLI; both are equivalent. The server hot-reloads the file on the next request.
 | `textReplacements` | `{}` | Symbol/string replacement map |
 | `hotkeys.selectedText` | `Ctrl+Alt+R` | `enabled` and `shortcut` for reading the selection |
 | `hotkeys.clipboard` | `Ctrl+Alt+C` | `enabled` and `shortcut` for reading the clipboard |
+| `whilePlaying.mode` | `volume` | `off`, `volume`, or `pause` while the voice speaks |
+| `whilePlaying.volume` | `50` | Duck target as a percentage of each app's own volume |
 
 ### Paths and portability
 
@@ -1105,6 +1203,7 @@ CLI; both are equivalent. The server hot-reloads the file on the next request.
 |---|---|
 | `%APPDATA%\winTTSas\config.json` | Settings |
 | `%LOCALAPPDATA%\winTTSas\runtime.json` | PID and log location |
+| `%LOCALAPPDATA%\winTTSas\while-playing.json` | Audio left ducked or paused by an interrupted run |
 | `%LOCALAPPDATA%\winTTSas\logs` | Logs |
 | `%LOCALAPPDATA%\winTTSas\cache` | Cached WAVs |
 
@@ -1274,6 +1373,9 @@ docs/reference.md
   `docs\NaturalVoiceSAPIAdapter-LICENSE.txt`.
 - Markdig is BSD-2-Clause, © 2016-2026 Alexandre Mutel. Its license is in
   `docs\Markdig-LICENSE.txt`.
+- C#/WinRT and the Windows SDK projections (`Microsoft.Windows.SDK.NET`,
+  `WinRT.Runtime`) are MIT, © Microsoft Corporation. They provide the media
+  session control used by `whilePlaying pause`.
 - The .NET 8 runtime is MIT, © .NET Foundation and Contributors.
   `licenses\` holds Microsoft's `LICENSE.TXT` and third-party notices.
 - winTTSas itself is MIT, © 2026 Magid William; see [LICENSE](../LICENSE).

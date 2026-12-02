@@ -28,6 +28,8 @@ public sealed record StatusInfo
     public double GainDb { get; init; }
     public double PitchSemitones { get; init; }
     public bool Normalize { get; init; }
+    public string WhilePlaying { get; init; } = "volume";
+    public int WhilePlayingVolume { get; init; } = 50;
     public double Speed { get; init; }
     public int Rate { get; init; }
     public int Voices { get; init; }

@@ -205,6 +205,8 @@ public sealed class SpeechService : IAsyncDisposable
             GainDb = config.GainDb,
             PitchSemitones = config.PitchSemitones,
             Normalize = config.NormalizeLoudness,
+            WhilePlaying = config.WhilePlaying.Mode,
+            WhilePlayingVolume = config.WhilePlaying.Volume,
             Speed = config.DefaultSpeed,
             Rate = SpeechRate.FromSpeed(config.DefaultSpeed),
             Voices = catalog.Voices.Count,

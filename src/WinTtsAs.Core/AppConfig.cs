@@ -34,6 +34,7 @@ public sealed class AppConfig
     public string TableMode { get; set; } = "flatten";
     public Dictionary<string, string> TextReplacements { get; set; } = new(StringComparer.Ordinal);
     public HotkeySettings Hotkeys { get; set; } = new();
+    public WhilePlayingSettings WhilePlaying { get; set; } = new();
 
     public void Normalize()
     {
@@ -82,6 +83,11 @@ public sealed class AppConfig
         Hotkeys ??= new HotkeySettings();
         Hotkeys.SelectedText = NormalizeHotkey(Hotkeys.SelectedText, "Ctrl+Alt+R");
         Hotkeys.Clipboard = NormalizeHotkey(Hotkeys.Clipboard, "Ctrl+Alt+C");
+
+        WhilePlaying ??= new WhilePlayingSettings();
+        WhilePlayingModes.TryNormalize(WhilePlaying.Mode, out var whilePlayingMode);
+        WhilePlaying.Mode = whilePlayingMode;
+        WhilePlaying.Volume = Math.Clamp(WhilePlaying.Volume, 0, 100);
 
         var replacements = new Dictionary<string, string>(StringComparer.Ordinal);
         if (TextReplacements is not null)
@@ -140,6 +146,18 @@ public sealed class AppConfig
         binding.Shortcut = shortcut;
         return binding;
     }
+}
+
+/// <summary>
+/// What happens to other apps' audio while the voice plays: nothing, ducked
+/// down to a percentage, or paused outright.
+/// </summary>
+public sealed class WhilePlayingSettings
+{
+    public string Mode { get; set; } = WhilePlayingModes.Default;
+
+    /// <summary>Target level as a percentage of each app's own volume.</summary>
+    public int Volume { get; set; } = 50;
 }
 
 public sealed class HotkeySettings

@@ -17,6 +17,7 @@ public static class AppPaths
 
     public static string ConfigFile => Path.Combine(ConfigDir, "config.json");
     public static string RuntimeFile => Path.Combine(LocalDir, "runtime.json");
+    public static string WhilePlayingFile => Path.Combine(LocalDir, "while-playing.json");
     public static string LogDir => Path.Combine(LocalDir, "logs");
     public static string CacheDir => Path.Combine(LocalDir, "cache");
 

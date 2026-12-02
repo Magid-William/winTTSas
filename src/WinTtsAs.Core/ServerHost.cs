@@ -125,7 +125,9 @@ public static class ServerHost
                 return 4;
             }
 
-            player = new SpeechPlayer(app.Services.GetRequiredService<ILogger<SpeechPlayer>>());
+            player = new SpeechPlayer(
+                app.Services.GetRequiredService<ILogger<SpeechPlayer>>(),
+                () => speech.Config.WhilePlaying);
             actions = new SpeechActions(
                 speech,
                 player,
@@ -288,6 +290,8 @@ public static class ServerHost
             gainDb = speech.Config.GainDb,
             pitch = speech.Config.PitchSemitones,
             normalize = speech.Config.NormalizeLoudness,
+            whilePlaying = speech.Config.WhilePlaying.Mode,
+            whilePlayingVolume = speech.Config.WhilePlaying.Volume,
             speed = speech.Config.DefaultSpeed,
             rate = SpeechRate.FromSpeed(speech.Config.DefaultSpeed),
             voices = speech.Voices.Count,
@@ -338,6 +342,18 @@ public static class ServerHost
             status = speech.GetStatus()
         }));
 
+        app.MapGet("/v1/while-playing", () => Results.Json(WhilePlayingPayload(speech)));
+
+        app.MapPost("/v1/while-playing", (HttpContext context) =>
+            HandleWhilePlayingAsync(context, speech, logger));
+
+        app.MapPost("/v1/while-playing/restore", () =>
+        {
+            WhilePlayingGuard.RestoreCurrent();
+            WhilePlayingRecovery.RestoreFromFile();
+            return Results.Json(WhilePlayingPayload(speech));
+        });
+
         app.MapPost("/v1/audio/speech", (HttpContext context) =>
             HandleSpeechAsync(context, speech, logger));
 
@@ -373,6 +389,106 @@ public static class ServerHost
 
         app.MapGet("/audio/{**segments}", (HttpContext context) =>
             HandleSpeechSegmentsAsync(context, speech, logger));
+    }
+
+    private static object WhilePlayingPayload(SpeechService speech)
+    {
+        var settings = speech.Config.WhilePlaying;
+
+        return new
+        {
+            @object = "while_playing",
+            mode = settings.Mode,
+            volume = settings.Volume,
+            description = WhilePlayingModes.Describe(settings.Mode, settings.Volume)
+        };
+    }
+
+    private static async Task HandleWhilePlayingAsync(
+        HttpContext context,
+        SpeechService speech,
+        ILogger logger)
+    {
+        WhilePlayingRequest? body = null;
+
+        if (context.Request.ContentLength.GetValueOrDefault() > 0 ||
+            context.Request.Headers.TransferEncoding.Count > 0)
+        {
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<WhilePlayingRequest>(
+                    context.Request.Body,
+                    JsonOptions,
+                    context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                await WriteError(
+                    context,
+                    StatusCodes.Status400BadRequest,
+                    "Invalid JSON body.",
+                    "invalid_request_error");
+                return;
+            }
+        }
+
+        var modeText = body?.Mode;
+        if (string.IsNullOrWhiteSpace(modeText))
+        {
+            modeText = context.Request.Query["mode"].ToString();
+        }
+
+        var volumeText = body?.Volume?.ToString(CultureInfo.InvariantCulture)
+            ?? context.Request.Query["volume"].ToString();
+
+        var config = ConfigStore.Load();
+
+        if (!string.IsNullOrWhiteSpace(modeText))
+        {
+            if (!WhilePlayingModes.TryNormalize(modeText, out var mode))
+            {
+                await WriteError(
+                    context,
+                    StatusCodes.Status400BadRequest,
+                    "mode must be off, volume, or pause.",
+                    "invalid_request_error",
+                    "mode");
+                return;
+            }
+
+            config.WhilePlaying.Mode = mode;
+        }
+
+        if (!string.IsNullOrWhiteSpace(volumeText))
+        {
+            if (!int.TryParse(
+                    volumeText,
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out var volume) ||
+                volume is < 0 or > 100)
+            {
+                await WriteError(
+                    context,
+                    StatusCodes.Status400BadRequest,
+                    "volume must be a whole percentage from 0 to 100.",
+                    "invalid_request_error",
+                    "volume");
+                return;
+            }
+
+            config.WhilePlaying.Volume = volume;
+        }
+
+        ConfigStore.Save(config);
+        speech.Reload(config);
+
+        logger.LogInformation(
+            "while playing: mode={Mode} volume={Volume}%",
+            config.WhilePlaying.Mode,
+            config.WhilePlaying.Volume);
+
+        await context.Response.WriteAsJsonAsync(WhilePlayingPayload(speech));
     }
 
     private static async Task<ControlResponse> HandleControlAsync(
@@ -411,6 +527,15 @@ public static class ServerHost
                         Error = ex.Message
                     };
                 }
+
+            case "restore":
+                WhilePlayingGuard.RestoreCurrent();
+                WhilePlayingRecovery.RestoreFromFile();
+                return new ControlResponse
+                {
+                    Ok = true,
+                    Status = BuildStatus(speech, hotkeys, actions)
+                };
 
             case "stop":
                 return new ControlResponse
@@ -865,6 +990,15 @@ public static class ServerHost
         {
             // best effort
         }
+    }
+
+    private sealed class WhilePlayingRequest
+    {
+        [JsonPropertyName("mode")]
+        public string? Mode { get; set; }
+
+        [JsonPropertyName("volume")]
+        public int? Volume { get; set; }
     }
 
     private sealed class OpenAiSpeechRequest

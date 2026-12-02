@@ -54,6 +54,7 @@ public static partial class CliApp
                 "speed" => await SpeedAsync(rest, cancellationToken),
                 "pitch" => await PitchAsync(rest, cancellationToken),
                 "normalize" or "loudnorm" => await NormalizeAsync(rest, cancellationToken),
+                "whileplaying" => await WhilePlayingAsync(rest, cancellationToken),
                 "port" => await PortAsync(rest, cancellationToken),
                 "format" => await FormatAsync(rest, cancellationToken),
                 "sanitize" => await SanitizeAsync(rest, cancellationToken),
@@ -90,6 +91,7 @@ Usage:
   winTTSas speed [0.25-4.0]
   winTTSas pitch [-12..+12]
   winTTSas normalize [on|off]
+  winTTSas whilePlaying [off|volume [0-100]|pause]
   winTTSas port [port]
   winTTSas format [mp3|wav|opus|aac|flac|pcm]
   winTTSas sanitize [on|off|--test <text>]
@@ -112,6 +114,7 @@ OpenAI clients:
 Notes:
   - start runs a background server; --foreground keeps it in this console.
   - format applies live; port restarts the server.
+  - whilePlaying ducks other audio to 50% while the voice speaks, by default.
   - logon uses HKCU Run and starts the hidden server at login.
   - selectedText and clipboard set global read-aloud hotkeys on the server.
   - setup copies the app to %LOCALAPPDATA%\Programs\winTTSas, adds it to PATH,
@@ -685,7 +688,10 @@ Notes:
             }
         }
 
-        WaveOutPlayer.Play(wav, deviceIndex);
+        using (WhilePlayingGuard.Start(config.WhilePlaying))
+        {
+            WaveOutPlayer.Play(wav, deviceIndex);
+        }
 
         Console.WriteLine("done.");
         return 0;
@@ -1105,6 +1111,104 @@ Options:
         if (server is not null)
         {
             Console.WriteLine($"Server normalization: {(server.Normalize ? "on" : "off")}.");
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> WhilePlayingAsync(
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        var config = ConfigStore.Load();
+
+        if (args.Length == 0)
+        {
+            Console.WriteLine(WhilePlayingModes.Describe(
+                config.WhilePlaying.Mode,
+                config.WhilePlaying.Volume));
+            return 0;
+        }
+
+        var action = args[0].Trim().ToLowerInvariant();
+
+        if (action is "restore" or "resume")
+        {
+            var response = await ControlPipeClient.SendAsync(
+                new ControlRequest { Cmd = "restore" },
+                3000,
+                cancellationToken);
+
+            // A server from an older build answers "unknown command"; the
+            // recorded state can still be undone without it.
+            if (response is null || !response.Ok)
+            {
+                if (WhilePlayingRecovery.RestoreFromFile())
+                {
+                    Console.WriteLine("Restored the audio that was ducked or paused.");
+                    return 0;
+                }
+            }
+
+            if (response is null)
+            {
+                Console.WriteLine("winTTSas is not running; nothing to restore.");
+                return 0;
+            }
+
+            if (!response.Ok)
+            {
+                Console.Error.WriteLine("restore failed: " + response.Error);
+                return 1;
+            }
+
+            Console.WriteLine("Restored the audio that was ducked or paused.");
+            return 0;
+        }
+
+        switch (action)
+        {
+            case "off" or "none":
+                config.WhilePlaying.Mode = WhilePlayingModes.Off;
+                break;
+
+            case "pause":
+                config.WhilePlaying.Mode = WhilePlayingModes.Pause;
+                break;
+
+            case "volume":
+            {
+                var percent = config.WhilePlaying.Volume;
+                if (args.Length > 1)
+                {
+                    if (!int.TryParse(args[1], out percent) || percent is < 0 or > 100)
+                    {
+                        Console.Error.WriteLine(
+                            "volume must be a whole percentage from 0 to 100.");
+                        return 1;
+                    }
+                }
+
+                config.WhilePlaying.Mode = WhilePlayingModes.Volume;
+                config.WhilePlaying.Volume = percent;
+                break;
+            }
+
+            default:
+                Console.Error.WriteLine(
+                    "usage: winTTSas whilePlaying [off|volume [0-100]|pause|restore]");
+                return 1;
+        }
+
+        ConfigStore.Save(config);
+        var server = await ReloadAsync(cancellationToken);
+
+        Console.WriteLine(
+            $"While playing set to {WhilePlayingModes.Describe(config.WhilePlaying.Mode, config.WhilePlaying.Volume)}.");
+        if (server is not null)
+        {
+            Console.WriteLine(
+                $"Server while playing: {WhilePlayingModes.Describe(server.WhilePlaying, server.WhilePlayingVolume)}.");
         }
 
         return 0;
@@ -1673,6 +1777,11 @@ Options:
         Console.WriteLine($"gain:     {FormatGain(status.GainDb)} dB");
         Console.WriteLine($"pitch:    {FormatPitch(status.PitchSemitones)} semitones");
         Console.WriteLine($"normalize: {(status.Normalize ? "on" : "off")}");
+        Console.WriteLine($"whilePlaying: {WhilePlayingModes.Describe(status.WhilePlaying, status.WhilePlayingVolume)}");
+        if (WhilePlayingRecovery.HasPending)
+        {
+            Console.WriteLine("warning:  an earlier run left other audio ducked or paused; run: winTTSas whilePlaying restore");
+        }
         Console.WriteLine($"speed:    {status.Speed:0.00} (SAPI rate {status.Rate})");
         Console.WriteLine($"voices:   {status.Voices} installed ({status.NaturalVoices} natural)");
         Console.WriteLine($"queue:    {status.Queue}/{status.QueueLimit}");
@@ -1711,6 +1820,7 @@ Options:
         Console.WriteLine($"gain:     {FormatGain(config.GainDb)} dB");
         Console.WriteLine($"pitch:    {FormatPitch(config.PitchSemitones)} semitones");
         Console.WriteLine($"normalize: {(config.NormalizeLoudness ? "on" : "off")}");
+        Console.WriteLine($"whilePlaying: {WhilePlayingModes.Describe(config.WhilePlaying.Mode, config.WhilePlaying.Volume)}");
         Console.WriteLine($"speed:    {config.DefaultSpeed:0.00} (SAPI rate {SpeechRate.FromSpeed(config.DefaultSpeed)})");
         Console.WriteLine($"voices:   {catalog.Voices.Count} installed ({catalog.NaturalCount} natural)");
         Console.WriteLine($"logon:    {(IsLogonEnabled() ? "on" : "off")}");
