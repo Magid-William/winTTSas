@@ -31,120 +31,166 @@ public static class WaveOutPlayer
         return devices;
     }
 
+    private const int PollMilliseconds = 20;
+
     public static void Play(
         byte[] wav,
         int? deviceIndex = null,
         CancellationToken cancellationToken = default)
     {
-        var (format, data) = ParseWav(wav);
-        if (format.wFormatTag != 1)
-        {
-            throw new InvalidOperationException(
-                "Only PCM WAV playback is supported by the sampler.");
-        }
+        PlayStreamAsync(Single(wav), deviceIndex, cancellationToken)
+            .GetAwaiter()
+            .GetResult();
+    }
 
-        // Long selections can be minutes of audio; scale the guard with the clip.
-        var durationMs = format.nAvgBytesPerSec == 0
-            ? 0
-            : (long)Math.Ceiling(data.Length * 1000.0 / format.nAvgBytesPerSec);
-        var timeoutMs = Math.Max(PlaybackTimeoutMs, (durationMs * 2) + 30_000);
+    private static async IAsyncEnumerable<byte[]> Single(byte[] wav)
+    {
+        await Task.CompletedTask;
+        yield return wav;
+    }
 
-        var device = deviceIndex is null
-            ? new UIntPtr(nuint.MaxValue)
-            : new UIntPtr((uint)deviceIndex.Value);
-
-        var result = waveOutOpen(
-            out var handle,
-            device,
-            ref format,
-            IntPtr.Zero,
-            IntPtr.Zero,
-            CallbackNull);
-
-        if (result != 0)
-        {
-            throw new InvalidOperationException($"waveOutOpen failed ({result}).");
-        }
-
-        IntPtr dataPointer = IntPtr.Zero;
-        IntPtr headerPointer = IntPtr.Zero;
+    /// <summary>
+    /// Plays WAV chunks back to back on one device. Audio starts as soon as the
+    /// first chunk arrives; later chunks are queued while earlier ones play, so
+    /// there is no gap between chunks as long as they arrive in time.
+    /// </summary>
+    public static async Task PlayStreamAsync(
+        IAsyncEnumerable<byte[]> wavChunks,
+        int? deviceIndex = null,
+        CancellationToken cancellationToken = default)
+    {
+        var handle = IntPtr.Zero;
+        var buffers = new List<Buffer>();
+        WaveFormatEx? format = null;
+        long queuedBytes = 0;
 
         try
         {
-            dataPointer = Marshal.AllocHGlobal(data.Length);
-            Marshal.Copy(data, 0, dataPointer, data.Length);
-
-            var headerSize = (uint)Marshal.SizeOf<WaveHdr>();
-            headerPointer = Marshal.AllocHGlobal((int)headerSize);
-            Marshal.StructureToPtr(
-                new WaveHdr
+            await foreach (var wav in wavChunks.WithCancellation(cancellationToken))
+            {
+                var (chunkFormat, data) = ParseWav(wav);
+                if (chunkFormat.wFormatTag != 1)
                 {
-                    lpData = dataPointer,
-                    dwBufferLength = (uint)data.Length
-                },
-                headerPointer,
-                fDeleteOld: false);
-
-            result = waveOutPrepareHeader(handle, headerPointer, headerSize);
-            if (result != 0)
-            {
-                throw new InvalidOperationException($"waveOutPrepareHeader failed ({result}).");
-            }
-
-            result = waveOutWrite(handle, headerPointer, headerSize);
-            if (result != 0)
-            {
-                throw new InvalidOperationException($"waveOutWrite failed ({result}).");
-            }
-
-            var deadline = Environment.TickCount64 + timeoutMs;
-            var cancelled = false;
-            while (true)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    waveOutReset(handle);
-                    cancelled = true;
-                    break;
+                    throw new InvalidOperationException(
+                        "Only PCM WAV playback is supported by the sampler.");
                 }
 
-                var header = Marshal.PtrToStructure<WaveHdr>(headerPointer);
-                if ((header.dwFlags & WhdrDone) != 0)
+                if (data.Length == 0)
                 {
-                    break;
+                    continue;
                 }
 
-                if (Environment.TickCount64 > deadline)
+                if (format is null)
                 {
-                    waveOutReset(handle);
-                    throw new TimeoutException("Timed out while playing the sample.");
+                    var device = deviceIndex is null
+                        ? new UIntPtr(nuint.MaxValue)
+                        : new UIntPtr((uint)deviceIndex.Value);
+
+                    var result = waveOutOpen(
+                        out handle,
+                        device,
+                        ref chunkFormat,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        CallbackNull);
+
+                    if (result != 0)
+                    {
+                        throw new InvalidOperationException($"waveOutOpen failed ({result}).");
+                    }
+
+                    format = chunkFormat;
+                }
+                else if (!SameFormat(format.Value, chunkFormat))
+                {
+                    throw new InvalidDataException(
+                        "Cannot stream WAV chunks with different formats.");
                 }
 
-                Thread.Sleep(20);
+                buffers.Add(new Buffer(handle, data));
+                queuedBytes += data.Length;
+                Reclaim(buffers);
             }
 
-            waveOutUnprepareHeader(handle, headerPointer, headerSize);
-
-            if (cancelled)
-            {
-                throw new OperationCanceledException(cancellationToken);
-            }
+            await DrainAsync(buffers, queuedBytes, format, cancellationToken);
         }
         finally
         {
-            waveOutClose(handle);
-
-            if (headerPointer != IntPtr.Zero)
+            if (handle != IntPtr.Zero)
             {
-                Marshal.FreeHGlobal(headerPointer);
+                waveOutReset(handle);
             }
 
-            if (dataPointer != IntPtr.Zero)
+            foreach (var buffer in buffers)
             {
-                Marshal.FreeHGlobal(dataPointer);
+                buffer.Dispose();
+            }
+
+            if (handle != IntPtr.Zero)
+            {
+                waveOutClose(handle);
             }
         }
     }
+
+    private static async Task DrainAsync(
+        List<Buffer> buffers,
+        long queuedBytes,
+        WaveFormatEx? format,
+        CancellationToken cancellationToken)
+    {
+        if (format is null)
+        {
+            return;
+        }
+
+        // Long selections can be minutes of audio; scale the guard with the clip.
+        var durationMs = format.Value.nAvgBytesPerSec == 0
+            ? 0
+            : (long)Math.Ceiling(queuedBytes * 1000.0 / format.Value.nAvgBytesPerSec);
+        var deadline = Environment.TickCount64 +
+            Math.Max(PlaybackTimeoutMs, (durationMs * 2) + 30_000);
+
+        while (true)
+        {
+            Reclaim(buffers);
+            if (buffers.Count == 0)
+            {
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (Environment.TickCount64 > deadline)
+            {
+                throw new TimeoutException("Timed out while playing the sample.");
+            }
+
+            await Task.Delay(PollMilliseconds, cancellationToken);
+        }
+    }
+
+    private static void Reclaim(List<Buffer> buffers)
+    {
+        for (var i = buffers.Count - 1; i >= 0; i--)
+        {
+            if (!buffers[i].IsDone)
+            {
+                continue;
+            }
+
+            buffers[i].Dispose();
+            buffers.RemoveAt(i);
+        }
+    }
+
+    private static bool SameFormat(WaveFormatEx left, WaveFormatEx right) =>
+        left.wFormatTag == right.wFormatTag &&
+        left.nChannels == right.nChannels &&
+        left.nSamplesPerSec == right.nSamplesPerSec &&
+        left.nAvgBytesPerSec == right.nAvgBytesPerSec &&
+        left.nBlockAlign == right.nBlockAlign &&
+        left.wBitsPerSample == right.wBitsPerSample;
 
     private static (WaveFormatEx Format, byte[] Data) ParseWav(byte[] wav)
     {
@@ -209,6 +255,81 @@ public static class WaveOutPlayer
         };
 
         return (format, data);
+    }
+
+    /// <summary>One queued waveOut buffer; freed once the device is done with it.</summary>
+    private sealed class Buffer : IDisposable
+    {
+        private IntPtr _handle;
+        private IntPtr _data;
+        private IntPtr _header;
+        private uint _headerSize;
+        private bool _prepared;
+
+        public Buffer(IntPtr handle, byte[] data)
+        {
+            try
+            {
+                _handle = handle;
+                _data = Marshal.AllocHGlobal(data.Length);
+                Marshal.Copy(data, 0, _data, data.Length);
+
+                _headerSize = (uint)Marshal.SizeOf<WaveHdr>();
+                _header = Marshal.AllocHGlobal((int)_headerSize);
+                Marshal.StructureToPtr(
+                    new WaveHdr
+                    {
+                        lpData = _data,
+                        dwBufferLength = (uint)data.Length
+                    },
+                    _header,
+                    fDeleteOld: false);
+
+                var result = waveOutPrepareHeader(handle, _header, _headerSize);
+                if (result != 0)
+                {
+                    throw new InvalidOperationException(
+                        $"waveOutPrepareHeader failed ({result}).");
+                }
+
+                _prepared = true;
+
+                result = waveOutWrite(handle, _header, _headerSize);
+                if (result != 0)
+                {
+                    throw new InvalidOperationException($"waveOutWrite failed ({result}).");
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public bool IsDone =>
+            (Marshal.PtrToStructure<WaveHdr>(_header).dwFlags & WhdrDone) != 0;
+
+        public void Dispose()
+        {
+            if (_prepared)
+            {
+                waveOutUnprepareHeader(_handle, _header, _headerSize);
+                _prepared = false;
+            }
+
+            if (_header != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_header);
+                _header = IntPtr.Zero;
+            }
+
+            if (_data != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_data);
+                _data = IntPtr.Zero;
+            }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

@@ -958,8 +958,9 @@ Unknown voices fall back to the default voice. Missing `voice` uses the default
 voice. Text is sanitized by default (Markdown, URLs, symbols); set
 `"sanitize": false` to speak the raw text. No SSML is interpreted.
 
-Long input is split at sentence boundaries, synthesized in chunks, concatenated,
-and transcoded once. `input` over the limit returns `400`.
+Long input is split at sentence boundaries, synthesized in chunks (in parallel,
+and cached per chunk), concatenated, and transcoded once. `input` over the limit
+returns `400`.
 
 ### Output formats
 
@@ -1267,14 +1268,19 @@ Result: about 460 MB on disk, about 194 MB zipped.
 - Long input is split at sentence boundaries, synthesized as WAV, concatenated,
   then transcoded once with ffmpeg. Pitch (`rubberband`), loudness
   normalization (`loudnorm`), and gain with a true-peak limiter all run in that
-  single encode.
+  single encode. Chunks render in parallel, and the first chunk is kept short
+  (about 320 characters) so speech can start early.
+- The read-aloud hotkeys stream: the first chunk plays while the rest are still
+  being synthesized and are queued behind it. With pitch, normalization, or gain
+  configured, the whole clip is rendered first because those filters are
+  stateful.
 - Markdown and symbol sanitization runs before normalization and chunking. The
   sanitized text is what enters the cache, so changing the policy changes the
   cache key.
 - Config changes are hot-reloaded from disk on the next request. The CLI also
   pokes the running server over the control pipe and reports the server's
   effective setting.
-- Canonical WAVs are cached by text/voice/rate/volume hash in
+- Canonical WAVs are cached per chunk by text/voice/rate/volume hash in
   `%LOCALAPPDATA%\winTTSas\cache`; logs and cache never contain plaintext text.
   Pitch, normalization, and gain are applied after the cache, so they never
   trigger re-synthesis.
@@ -1283,8 +1289,9 @@ Result: about 460 MB on disk, about 194 MB zipped.
 - Global hotkeys use `RegisterHotKey` on a dedicated message-loop thread in the
   server, with auto-repeat suppressed. Each press is handled on a worker that
   reads the text, synthesizes WAV through the same pipeline, and plays it on a
-  cancellable background thread. Selection reading injects `Ctrl+C` after the
-  shortcut modifiers are released and restores the plain-text clipboard.
+  cancellable background thread, chunk by chunk. Selection reading injects
+  `Ctrl+C` after the shortcut modifiers are released and restores the
+  plain-text clipboard.
 - The CLI and server are self-contained; ffmpeg is resolved from the bundled
   `tools\ffmpeg\ffmpeg.exe` first, then `PATH`.
 
@@ -1327,7 +1334,9 @@ Result: about 460 MB on disk, about 194 MB zipped.
 
 ## Limitations
 
-- No true streaming: audio is returned after synthesis.
+- No true HTTP streaming: the response is sent after the whole clip is
+  synthesized and transcoded. Read-aloud playback does stream: the first short
+  chunk starts while the rest are rendered.
 - No SSML: per-span prosody, emphasis, and voice switching are not interpreted.
   Pitch, speed, and loudness are global per request.
 - Text sanitization is on by default; use `sanitize off` or `--raw` to speak raw text.

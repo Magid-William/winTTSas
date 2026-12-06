@@ -78,38 +78,59 @@ public sealed class SpeechActions : IDisposable
             text = Truncate(text, _speech.Config.MaxTextLength);
             _log.LogInformation("hotkey: reading {Action} ({Chars} chars)", action, text.Length);
 
-            var result = await _speech.SynthesizeAsync(
-                    text,
-                    voiceRequest: null,
-                    formatRequest: "wav",
-                    speedRequest: null,
-                    gainDbRequest: null,
-                    pitchSemitonesRequest: null,
-                    normalizeRequest: null,
-                    sanitizeRequest: null,
-                    cts.Token)
-                .ConfigureAwait(false);
-
-            cts.Token.ThrowIfCancellationRequested();
-
-            lock (_gate)
+            // Chunk synthesis and playback run together: the first short chunk
+            // plays while the rest are still being rendered. Null means gain,
+            // pitch, or loudness filtering needs the finished clip.
+            var chunks = _speech.OpenPlaybackStream(text, sanitizeRequest: null, cts.Token);
+            if (chunks is not null)
             {
-                if (generation != _generation)
+                lock (_gate)
                 {
-                    return;
+                    if (generation != _generation)
+                    {
+                        return;
+                    }
                 }
 
-                _cts = null;
+                _player.PlayStream(chunks);
+                started = true;
+                _log.LogInformation("hotkey: speaking {Action} (streaming)", action);
             }
+            else
+            {
+                // Gain, pitch, or loudness filtering is stateful: render the
+                // whole clip, then play it.
+                var result = await _speech.SynthesizeAsync(
+                        text,
+                        voiceRequest: null,
+                        formatRequest: "wav",
+                        speedRequest: null,
+                        gainDbRequest: null,
+                        pitchSemitonesRequest: null,
+                        normalizeRequest: null,
+                        sanitizeRequest: null,
+                        cts.Token)
+                    .ConfigureAwait(false);
 
-            _player.Play(result.Audio);
-            started = true;
+                cts.Token.ThrowIfCancellationRequested();
 
-            _log.LogInformation(
-                "hotkey: speaking {Action} ({Ms} ms, {Bytes} bytes)",
-                action,
-                result.ElapsedMs,
-                result.Audio.Length);
+                lock (_gate)
+                {
+                    if (generation != _generation)
+                    {
+                        return;
+                    }
+                }
+
+                _player.Play(result.Audio);
+                started = true;
+
+                _log.LogInformation(
+                    "hotkey: speaking {Action} ({Ms} ms, {Bytes} bytes)",
+                    action,
+                    result.ElapsedMs,
+                    result.Audio.Length);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -163,6 +184,9 @@ public sealed class SpeechActions : IDisposable
         lock (_gate)
         {
             _busy = false;
+            var cts = _cts;
+            _cts = null;
+            cts?.Dispose();
         }
     }
 

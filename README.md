@@ -71,7 +71,8 @@ application, and one command turns a line of text into a file.
 - **Tunable delivery.** Speed, pitch in semitones, gain, and optional loudness
   normalization, per request or as defaults.
 - **Read aloud from anywhere.** `Ctrl+Alt+R` reads the selection, `Ctrl+Alt+C`
-  reads the clipboard, and pressing the shortcut again stops.
+  reads the clipboard, and pressing the shortcut again stops. Long selections
+  start speaking after the first short chunk, not after the whole clip.
 - **Friendly to scripts.** `sample` speaks or saves one line, URL routes
   synthesize without a JSON body, and `status --json` reports the real values.
 - **Installed by one wizard.** Run the MSI, keep its last checkbox checked, and
@@ -762,8 +763,9 @@ Invoke-WebRequest -Uri http://127.0.0.1:5178/v1/audio/speech `
 | `instructions` | Accepted and ignored |
 
 Unknown voices fall back to the default voice. No SSML is interpreted. Long
-input is split at sentence boundaries, synthesized in chunks, concatenated, and
-transcoded once. Input over the limit returns `400`.
+input is split at sentence boundaries, synthesized in chunks (in parallel, and
+cached per chunk), concatenated, and transcoded once. Input over the limit
+returns `400`.
 
 ##### Output formats
 
@@ -1021,11 +1023,16 @@ winTTSas format mp3
 - Long input is split at sentence boundaries, synthesized as WAV, concatenated,
   then transcoded once with ffmpeg. Pitch (`rubberband`), loudness
   normalization (`loudnorm`), and gain with a true-peak limiter all run in that
-  single encode.
+  single encode. Chunks render in parallel, and the first chunk is kept short
+  (about 320 characters) so speech can start early.
+- The read-aloud hotkeys stream: the first chunk plays while the rest are still
+  being synthesized and are queued behind it. With pitch, normalization, or gain
+  configured, the whole clip is rendered first because those filters are
+  stateful.
 - Markdown and symbol sanitization runs before normalization and chunking. The
   sanitized text is what enters the cache, so changing the policy changes the
   cache key.
-- Canonical WAVs are cached by text/voice/rate/volume hash under
+- Canonical WAVs are cached per chunk by text/voice/rate/volume hash under
   `%LOCALAPPDATA%\winTTSas\cache`; logs and cache keys never contain plaintext
   text. Pitch, normalization, and gain are applied after the cache, so they
   never trigger re-synthesis.
