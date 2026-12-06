@@ -1,8 +1,9 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace WinTtsAs.Core;
 
-/// <summary>Plays one clip at a time on a background thread and can stop it.</summary>
+/// <summary>Plays one clip at a time on a background task and can stop it.</summary>
 public sealed class SpeechPlayer : IDisposable
 {
     private readonly ILogger<SpeechPlayer>? _log;
@@ -21,7 +22,7 @@ public sealed class SpeechPlayer : IDisposable
         _whilePlaying = whilePlaying;
     }
 
-    /// <summary>Raised on the playback thread when the current clip finishes.</summary>
+    /// <summary>Raised after the current clip finishes or fails.</summary>
     public event Action? PlaybackCompleted;
 
     public bool IsPlaying => _playing;
@@ -30,11 +31,21 @@ public sealed class SpeechPlayer : IDisposable
 
     public void Play(byte[] wav, int? deviceIndex = null)
     {
-        Stop();
+        Start(Single(wav), deviceIndex);
+    }
 
-        // Bluetooth headsets and idle endpoints can swallow the first ~100 ms
-        // of a stream, which cuts the first phoneme of a short clip.
-        var clip = WavConcatenator.PrependSilence(wav, LeadInMilliseconds);
+    /// <summary>
+    /// Plays chunks as they are synthesized: the first chunk starts immediately
+    /// and the rest queue behind it while playback continues.
+    /// </summary>
+    public void PlayStream(IAsyncEnumerable<byte[]> chunks, int? deviceIndex = null)
+    {
+        Start(chunks, deviceIndex);
+    }
+
+    private void Start(IAsyncEnumerable<byte[]> chunks, int? deviceIndex)
+    {
+        Stop();
 
         // Duck or pause everything else before the first word; the lead-in
         // silence hides most of the couple of milliseconds this takes.
@@ -50,13 +61,31 @@ public sealed class SpeechPlayer : IDisposable
             _playing = true;
         }
 
-        var thread = new Thread(() => Run(clip, deviceIndex, cts, generation))
-        {
-            IsBackground = true,
-            Name = "winTTSas-speech"
-        };
+        _ = Task.Run(() => RunAsync(chunks, deviceIndex, cts, generation));
+    }
 
-        thread.Start();
+    private static async IAsyncEnumerable<byte[]> Single(byte[] wav)
+    {
+        await Task.CompletedTask;
+        yield return wav;
+    }
+
+    /// <summary>
+    /// Adds lead-in silence to the first chunk only, so a Bluetooth headset has
+    /// time to wake without padding every chunk.
+    /// </summary>
+    private static async IAsyncEnumerable<byte[]> WithLeadIn(
+        IAsyncEnumerable<byte[]> chunks,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var first = true;
+        await foreach (var chunk in chunks.WithCancellation(cancellationToken))
+        {
+            yield return first
+                ? WavConcatenator.PrependSilence(chunk, LeadInMilliseconds)
+                : chunk;
+            first = false;
+        }
     }
 
     public void Stop()
@@ -79,12 +108,20 @@ public sealed class SpeechPlayer : IDisposable
         guard?.Dispose();
     }
 
-    private void Run(byte[] wav, int? deviceIndex, CancellationTokenSource cts, int generation)
+    private async Task RunAsync(
+        IAsyncEnumerable<byte[]> chunks,
+        int? deviceIndex,
+        CancellationTokenSource cts,
+        int generation)
     {
         var current = false;
         try
         {
-            WaveOutPlayer.Play(wav, deviceIndex, cts.Token);
+            await WaveOutPlayer.PlayStreamAsync(
+                    WithLeadIn(chunks, cts.Token),
+                    deviceIndex,
+                    cts.Token)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

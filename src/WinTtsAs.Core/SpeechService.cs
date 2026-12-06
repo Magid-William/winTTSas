@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace WinTtsAs.Core;
@@ -107,6 +108,140 @@ public sealed class SpeechService : IAsyncDisposable
         bool? sanitizeRequest,
         CancellationToken cancellationToken)
     {
+        var stopwatch = Stopwatch.StartNew();
+        var plan = Prepare(
+            text,
+            voiceRequest,
+            formatRequest,
+            speedRequest,
+            gainDbRequest,
+            pitchSemitonesRequest,
+            normalizeRequest,
+            sanitizeRequest);
+
+        var parts = new byte[plan.Chunks.Count][];
+        var hits = 0;
+
+        // The pool has several workers; a single request should use them instead
+        // of rendering one chunk at a time. The gate keeps the shared queue shallow.
+        using var gate = new SemaphoreSlim(
+            Math.Max(1, Math.Min(_pool.WorkerCount, plan.Chunks.Count)));
+        await Task.WhenAll(plan.Chunks.Select(async (chunk, index) =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var (wav, hit) = await GetChunkAsync(chunk, plan, cancellationToken)
+                    .ConfigureAwait(false);
+                parts[index] = wav;
+                if (hit)
+                {
+                    Interlocked.Increment(ref hits);
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        })).ConfigureAwait(false);
+
+        var wavAll = WavConcatenator.Concat(parts);
+        var audio = await _ffmpeg.ToFormatAsync(
+            wavAll,
+            plan.Format,
+            plan.GainDb,
+            plan.PitchSemitones,
+            plan.Normalize,
+            cancellationToken).ConfigureAwait(false);
+        stopwatch.Stop();
+
+        return new SpeechResult(
+            audio,
+            AudioFormats.ContentType(plan.Format),
+            plan.VoiceName,
+            plan.Speed,
+            plan.Rate,
+            plan.GainDb,
+            plan.PitchSemitones,
+            plan.Normalize,
+            hits == plan.Chunks.Count,
+            stopwatch.ElapsedMilliseconds);
+    }
+
+    /// <summary>
+    /// WAV chunks ready to play as they arrive, or null when the request needs
+    /// stateful post-processing (gain, pitch, loudness), which requires the
+    /// finished clip and goes through <see cref="SynthesizeAsync"/> instead.
+    /// </summary>
+    public IAsyncEnumerable<byte[]>? OpenPlaybackStream(
+        string text,
+        bool? sanitizeRequest,
+        CancellationToken cancellationToken)
+    {
+        var plan = Prepare(
+            text,
+            voiceRequest: null,
+            formatRequest: "wav",
+            speedRequest: null,
+            gainDbRequest: null,
+            pitchSemitonesRequest: null,
+            normalizeRequest: null,
+            sanitizeRequest);
+
+        if (Math.Abs(plan.GainDb) >= 0.05 ||
+            Math.Abs(plan.PitchSemitones) >= 0.05 ||
+            plan.Normalize)
+        {
+            return null;
+        }
+
+        return StreamCoreAsync(plan, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<byte[]> StreamCoreAsync(
+        SpeechPlan plan,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        foreach (var chunk in plan.Chunks)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (wav, _) = await GetChunkAsync(chunk, plan, cancellationToken)
+                .ConfigureAwait(false);
+            yield return wav;
+        }
+    }
+
+    private async Task<(byte[] Wav, bool CacheHit)> GetChunkAsync(
+        string chunk,
+        SpeechPlan plan,
+        CancellationToken cancellationToken)
+    {
+        // Cache per chunk, so repeated sentences are reused even when the
+        // surrounding text changed.
+        var key = AudioCache.Key(chunk, plan.VoiceName, plan.Rate, plan.Volume);
+        var wav = _cache.TryGet(key);
+        if (wav is not null)
+        {
+            return (wav, true);
+        }
+
+        wav = await _pool.SynthesizeAsync(
+            new SynthesisRequest(chunk, plan.VoiceName, plan.Rate, plan.Volume),
+            cancellationToken).ConfigureAwait(false);
+        _cache.Set(key, wav);
+        return (wav, false);
+    }
+
+    private SpeechPlan Prepare(
+        string text,
+        string? voiceRequest,
+        string? formatRequest,
+        double? speedRequest,
+        double? gainDbRequest,
+        double? pitchSemitonesRequest,
+        bool? normalizeRequest,
+        bool? sanitizeRequest)
+    {
         ReloadIfConfigChanged();
 
         var config = _config;
@@ -137,53 +272,33 @@ public sealed class SpeechService : IAsyncDisposable
             1);
         var normalize = normalizeRequest ?? config.NormalizeLoudness;
         var rate = SpeechRate.FromSpeed(speed);
-        var cacheKey = AudioCache.Key(normalized, voice.Name, rate, config.Volume);
+        var chunks = TextChunker.Split(
+            normalized,
+            config.ChunkChars,
+            config.FirstChunkChars);
 
-        var stopwatch = Stopwatch.StartNew();
-        var cacheHit = false;
-        var wav = _cache.TryGet(cacheKey);
-
-        if (wav is null)
-        {
-            var chunks = TextChunker.Split(normalized, config.ChunkChars);
-            var parts = new List<byte[]>(chunks.Count);
-
-            foreach (var chunk in chunks)
-            {
-                parts.Add(await _pool.SynthesizeAsync(
-                    new SynthesisRequest(chunk, voice.Name, rate, config.Volume),
-                    cancellationToken));
-            }
-
-            wav = WavConcatenator.Concat(parts);
-            _cache.Set(cacheKey, wav);
-        }
-        else
-        {
-            cacheHit = true;
-        }
-
-        var audio = await _ffmpeg.ToFormatAsync(
-            wav,
-            format,
-            gainDb,
-            pitchSemitones,
-            normalize,
-            cancellationToken);
-        stopwatch.Stop();
-
-        return new SpeechResult(
-            audio,
-            AudioFormats.ContentType(format),
+        return new SpeechPlan(
             voice.Name,
-            speed,
             rate,
+            config.Volume,
+            format,
+            speed,
             gainDb,
             pitchSemitones,
             normalize,
-            cacheHit,
-            stopwatch.ElapsedMilliseconds);
+            chunks);
     }
+
+    private sealed record SpeechPlan(
+        string VoiceName,
+        int Rate,
+        int Volume,
+        string Format,
+        double Speed,
+        double GainDb,
+        double PitchSemitones,
+        bool Normalize,
+        IReadOnlyList<string> Chunks);
 
     public StatusInfo GetStatus()
     {

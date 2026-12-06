@@ -38,7 +38,9 @@ public sealed class AudioCache
 
     public static string Key(string text, string voice, int rate, int volume)
     {
-        var raw = $"v1|{voice}|{rate}|{volume}|{text}";
+        // "chunk-v2": entries are individual chunks, not whole inputs, so a
+        // sentence can be reused across different passages.
+        var raw = $"chunk-v2|{voice}|{rate}|{volume}|{text}";
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))
             .ToLowerInvariant();
     }
