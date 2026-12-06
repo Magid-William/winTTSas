@@ -16,6 +16,7 @@ public sealed class AppConfig
     public bool NormalizeLoudness { get; set; } = false;
     public int MaxTextLength { get; set; } = 4096;
     public int ChunkChars { get; set; } = 1200;
+    public int FirstChunkChars { get; set; } = 120;
     public int Workers { get; set; } = 2;
     public int QueueLimit { get; set; } = 20;
     public int Volume { get; set; } = 100;
@@ -65,6 +66,7 @@ public sealed class AppConfig
         DefaultSpeed = Math.Clamp(DefaultSpeed, 0.25, 4.0);
         MaxTextLength = Math.Clamp(MaxTextLength, 1, 16_000);
         ChunkChars = Math.Clamp(ChunkChars, 200, Math.Max(200, MaxTextLength));
+        FirstChunkChars = Math.Clamp(FirstChunkChars, 40, ChunkChars);
         Workers = Math.Clamp(Workers, 1, 4);
         QueueLimit = Math.Clamp(QueueLimit, 1, 100);
         Volume = Math.Clamp(Volume, 0, 100);

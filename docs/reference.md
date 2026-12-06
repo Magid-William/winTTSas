@@ -1134,6 +1134,7 @@ CLI; both are equivalent. The server hot-reloads the file on the next request.
   "normalizeLoudness": false,
   "maxTextLength": 4096,
   "chunkChars": 1200,
+  "firstChunkChars": 120,
   "workers": 2,
   "queueLimit": 20,
   "volume": 100,
@@ -1177,6 +1178,7 @@ CLI; both are equivalent. The server hot-reloads the file on the next request.
 | `normalizeLoudness` | `false` | Normalize loudness with ffmpeg `loudnorm` |
 | `maxTextLength` | `4096` | Reject longer input |
 | `chunkChars` | `1200` | Split long text at sentence boundaries |
+| `firstChunkChars` | `120` | Cap on the first chunk, so playback starts sooner; 40-`chunkChars` |
 | `workers` | `2` | SAPI worker threads, 1-4 |
 | `queueLimit` | `20` | Bounded synthesis queue |
 | `volume` | `100` | SAPI volume 0-100 for synthesis |
@@ -1269,7 +1271,7 @@ Result: about 460 MB on disk, about 194 MB zipped.
   then transcoded once with ffmpeg. Pitch (`rubberband`), loudness
   normalization (`loudnorm`), and gain with a true-peak limiter all run in that
   single encode. Chunks render in parallel, and the first chunk is kept short
-  (about 320 characters) so speech can start early.
+  (120 characters by default, `firstChunkChars`) so speech can start early.
 - The read-aloud hotkeys stream: the first chunk plays while the rest are still
   being synthesized and are queued behind it. With pitch, normalization, or gain
   configured, the whole clip is rendered first because those filters are

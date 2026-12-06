@@ -18,12 +18,6 @@ public sealed record SpeechResult(
 
 public sealed class SpeechService : IAsyncDisposable
 {
-    /// <summary>
-    /// The first chunk stays short so playback can start after roughly one
-    /// sentence instead of after the whole text.
-    /// </summary>
-    private const int FirstChunkChars = 320;
-
     private readonly ILogger<SpeechService> _log;
     private readonly SapiWorkerPool _pool;
     private readonly AudioCache _cache;
@@ -281,7 +275,7 @@ public sealed class SpeechService : IAsyncDisposable
         var chunks = TextChunker.Split(
             normalized,
             config.ChunkChars,
-            Math.Min(config.ChunkChars, FirstChunkChars));
+            config.FirstChunkChars);
 
         return new SpeechPlan(
             voice.Name,

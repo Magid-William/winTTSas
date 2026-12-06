@@ -1024,7 +1024,7 @@ winTTSas format mp3
   then transcoded once with ffmpeg. Pitch (`rubberband`), loudness
   normalization (`loudnorm`), and gain with a true-peak limiter all run in that
   single encode. Chunks render in parallel, and the first chunk is kept short
-  (about 320 characters) so speech can start early.
+  (120 characters by default, `firstChunkChars`) so speech can start early.
 - The read-aloud hotkeys stream: the first chunk plays while the rest are still
   being synthesized and are queued behind it. With pitch, normalization, or gain
   configured, the whole clip is rendered first because those filters are
